@@ -17,6 +17,7 @@ import psycopg
 KST = timezone(timedelta(hours=9))
 SEOUL_URL = "http://openapi.seoul.go.kr:8088"
 KMA_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst"
+KOTSA_URL = "https://apis.data.go.kr/B553881/Parking_v1/PrkRealtimeInfo_v1"
 PAGE = 1000
 GRID = (60, 127)  # 종로구 청운효자동이 속한 격자. 다른 격자는 기상자료개방포털에서 과거 예보로 받을 수 있다
 RETRY_WAIT = 5
@@ -158,6 +159,82 @@ def collect_parking(conn, now):
     return len(rows)
 
 
+# --- 한국교통안전공단 (구영 주차장) ---
+
+def parse_kotsa(body):
+    try:
+        data = json.loads(body)
+        code = data["resultCode"]
+    except (ValueError, KeyError, TypeError):  # 키 오류 등은 JSON을 요청해도 XML로 온다
+        m = re.search(r"<errMsg>(\w+)<", body)
+        raise ApiError(m.group(1) if m else "JSON이 아닌 응답") from None
+    if code != "0":
+        raise ApiError(f"교통안전공단 오류 코드 {code}")
+    if not data["PrkRealtimeInfo"]:
+        raise ApiError("교통안전공단 빈 페이지")
+    return data["PrkRealtimeInfo"], int(data["totalCount"])
+
+
+def fetch_kotsa():
+    rows, total = [], 1
+    while len(rows) < total:
+        query = urllib.parse.urlencode({
+            "serviceKey": urllib.parse.unquote(env("PARKING_API_KEY")),
+            "pageNo": len(rows) // PAGE + 1, "numOfRows": PAGE, "format": 2})
+        page, total = fetch(f"{KOTSA_URL}?{query}", parse_kotsa)
+        rows += page
+    return rows
+
+
+def lot_keys(name, address):
+    """같은 주차장인지 비교할 이름과 지번. 두 API의 표기 차이(띄어쓰기, "공영주차장(시)", 끝의 "-0")를 없앤다."""
+    name = re.sub(r"\(시\)$|공영|관광버스전용|주차장|\s", "", name)
+    lot = re.search(r"(\S+구)\s+(\S+)\s+(산?\d+(?:-\d+)?)", address or "")
+    return name, lot and (lot[1], lot[2], re.sub(r"-0$", "", lot[3]))
+
+
+def new_lots(rows, known):
+    """서울시 API에 없는 서울 주차장만 고른다. known은 (이름, 주소, 면수) 목록이다.
+
+    잘못 빼면 그 자료는 다시 받을 수 없으므로, 면수가 비슷하고 이름이나 지번까지 같을 때만 뺀다.
+    """
+    known = [(*lot_keys(name, address), capacity) for name, address, capacity in known]
+    result = []
+    for r in rows:
+        if not r["prk_plce_adres_sido"].startswith("서울") or r["prk_plce_nm"].endswith("(시)"):
+            continue
+        name, lot = lot_keys(r["prk_plce_nm"], r["prk_plce_adres"])
+        total = int(r["pkfc_ParkingLots_total"])
+        if not any(abs(total - capacity) <= max(2, capacity * 0.05) and (name == n or (lot and lot == a))
+                   for n, a, capacity in known):
+            result.append(r)
+    return result
+
+
+def collect_parking_gu(conn, now):
+    known = conn.execute("select name, address, capacity from parking_lot where source = 'seoul'").fetchall()
+    rows = new_lots(fetch_kotsa(), known)
+    if not rows:
+        raise ApiError("구영 주차장 0곳")
+    with conn.cursor() as cur:
+        cur.executemany(
+            """insert into parking_lot (lot_id, name, address, capacity, source) values (%s, %s, %s, %s, 'kotsa')
+               on conflict (lot_id) do update set name = excluded.name, address = excluded.address,
+                   capacity = excluded.capacity
+               where (parking_lot.name, parking_lot.address, parking_lot.capacity)
+                   is distinct from (excluded.name, excluded.address, excluded.capacity)""",
+            [(r["prk_center_id"], r["prk_plce_nm"], r["prk_plce_adres"], int(r["pkfc_ParkingLots_total"]))
+             for r in rows])
+        # 이 API에는 측정 시각이 없어 받은 시각을 15분 단위로 내려 쓴다
+        cur.executemany(
+            """insert into parking_status values (%s, %s, %s)
+               on conflict (lot_id, measured_at) do update set parked = excluded.parked
+               where parking_status.parked <> excluded.parked""",
+            [(r["prk_center_id"], floor_15min(now),
+              int(r["pkfc_ParkingLots_total"]) - int(r["pkfc_Available_ParkingLots_total"])) for r in rows])
+    return len(rows)
+
+
 def parse_kst(text, fmt):
     return datetime.strptime(text, fmt).replace(tzinfo=KST)
 
@@ -245,7 +322,8 @@ def run(conn, source, collect):
 
 def main():
     load_env()
-    sources = {"bike": collect_bike, "parking": collect_parking, "forecast": collect_forecast}
+    sources = {"bike": collect_bike, "parking": collect_parking,
+               "parking_gu": collect_parking_gu, "forecast": collect_forecast}
     try:
         # prepare_threshold=None: 연결 풀러를 거쳐도 동작하게 한다
         with psycopg.connect(env("DATABASE_URL"), autocommit=True, connect_timeout=15,
