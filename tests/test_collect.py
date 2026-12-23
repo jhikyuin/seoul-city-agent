@@ -26,6 +26,11 @@ def lot(code, parked=5.0, live="1", at="2026-12-22 17:20:21"):
             "NOW_PRK_VHCL_CNT": parked, "NOW_PRK_VHCL_UPDT_TM": at}
 
 
+def gu_lot(code, name="구청", address="서울특별시 중구 신당동  9-1", total="10", free="4", sido="서울특별시"):
+    return {"prk_center_id": code, "prk_plce_nm": name, "prk_plce_adres": address, "prk_plce_adres_sido": sido,
+            "pkfc_ParkingLots_total": total, "pkfc_Available_ParkingLots_total": free}
+
+
 def seoul_body(rows, code="INFO-000"):
     return json.dumps({"x": {"RESULT": {"CODE": code}, "row": rows}})
 
@@ -76,6 +81,26 @@ class ParseTest(unittest.TestCase):
         rows = [lot("a"), lot("b", live="0"), lot("c", at="")]
         self.assertEqual([r["PKLT_CD"] for r in collect.live_parking(rows)], ["a"])
 
+    def test_new_lots_drops_only_the_same_lot(self):
+        known = [("동대문 공영주차장(시)", "중구 신당동 251-7", 1090), ("세종로 공영주차장(시)", "종로구 세종로 80-1", 1260)]
+        rows = [gu_lot("same_address", "을지로119안전센터", "서울특별시 중구 신당동  251-7", "1090"),
+                gu_lot("same_name", "세종로", "서울특별시 종로구 세종대로 지하189", "1260"),
+                gu_lot("tagged", "청계1(북) 공영주차장(시)"),
+                gu_lot("other_city", sido="대구광역시"), gu_lot("no_city", sido=""),
+                gu_lot("other_size", "세종로", total="40"), gu_lot("new")]
+        self.assertEqual([r["prk_center_id"] for r in collect.new_lots(rows, known)], ["other_size", "new"])
+
+    def test_kotsa_pages_and_errors(self):
+        body = lambda *codes: json.dumps({"resultCode": "0", "totalCount": "3",
+                                          "PrkRealtimeInfo": [gu_lot(c) for c in codes]}).encode()
+        with patch.dict(os.environ, PARKING_API_KEY="k"), patch.object(collect, "PAGE", 2), \
+                patch("urllib.request.urlopen", side_effect=[io.BytesIO(body("a", "b")), io.BytesIO(body("c"))]) as opened:
+            self.assertEqual(len(collect.fetch_kotsa()), 3)
+        self.assertIn("pageNo=2&", opened.call_args.args[0])
+        for bad, message in (("<errMsg>NO_KEY</errMsg>", "NO_KEY"), (body().decode(), "빈 페이지")):
+            with self.assertRaisesRegex(collect.ApiError, message):
+                collect.parse_kotsa(bad)
+
     def test_latest_issue(self):
         for now, expected in (("12-22 17:14", "12-22 14"), ("12-22 17:15", "12-22 17"),
                               ("12-22 01:00", "12-21 23"), ("12-22 02:20", "12-22 02")):
@@ -121,6 +146,24 @@ class DbTest(unittest.TestCase):
         self.assertEqual(self.one("select measured_at from parking_status")[0],
                          datetime(2026, 12, 22, 8, 20, 21, tzinfo=timezone.utc))
 
+    def test_district_parking_is_stored_next_to_city_parking(self):
+        now = datetime(2026, 12, 22, 8, 18, tzinfo=timezone.utc)
+        with patch.object(collect, "fetch_seoul", return_value=[lot("a")]):
+            collect.collect_parking(self.conn, None)
+        for free in ("4", "3"):
+            with patch.object(collect, "fetch_kotsa", return_value=[gu_lot("dup", "a"), gu_lot("b", free=free)]):
+                self.assertEqual(collect.collect_parking_gu(self.conn, now), 1)
+        self.assertEqual(self.conn.execute("select lot_id, source from parking_lot order by 1").fetchall(),
+                         [("a", "seoul"), ("b", "kotsa")])
+        self.assertEqual(self.one("select count(*), max(parked), max(measured_at) from parking_status where lot_id = 'b'"),
+                         (1, 7, now.replace(minute=15)))
+
+    def test_schema_upgrades_existing_database(self):
+        self.conn.execute("alter table parking_lot drop column source")
+        self.conn.execute("insert into parking_lot values ('old', 'x', null, null)")
+        self.conn.execute((ROOT / "sql/schema.sql").read_text(encoding="utf-8"))
+        self.assertEqual(self.one("select source from parking_lot")[0], "seoul")
+
     def test_forecast_fetched_once_per_issue(self):
         now = datetime(2026, 12, 22, 8, 30, tzinfo=timezone.utc)
         with patch.dict(os.environ, KMA_API_KEY="k"), \
@@ -141,7 +184,7 @@ class DbTest(unittest.TestCase):
     def test_health_and_gap_query(self):
         self.conn.execute("""insert into collection_run (source, started_at, ok) values
             ('bike', now() - interval '27 minutes', true), ('bike', now() - interval '1 minute', true),
-            ('parking', now() - interval '3 hours', true), ('forecast', now(), true)""")
+            ('parking', now() - interval '3 hours', true), ('parking_gu', now(), true), ('forecast', now(), true)""")
         self.assertEqual(health.find_problems(self.conn, 10**6), ["parking 수집이 2시간 넘게 멈춤"])
         self.assertIn("DB 용량이 70%를 넘음", health.find_problems(self.conn, 1))
         gaps = self.conn.execute((ROOT / "sql/gaps.sql").read_text(encoding="utf-8").split(";")[0]).fetchall()

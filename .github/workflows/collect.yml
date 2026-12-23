@@ -23,4 +23,5 @@ jobs:
         env:
           SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
           KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
+          PARKING_API_KEY: ${{ secrets.PARKING_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}

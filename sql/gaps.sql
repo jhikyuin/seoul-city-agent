@@ -16,9 +16,10 @@ from pairs
 where gap_end - gap_start > case source when 'forecast' then interval '7 hours' else interval '25 minutes' end
 order by gap_start;
 
--- 2) 수집은 되는데 기준 시각이 3시간 넘게 멈춘 주차장 (센서나 연계 문제)
+-- 2) (서울시 API만) 수집은 되는데 기준 시각이 3시간 넘게 멈춘 주차장 (센서나 연계 문제)
 select l.lot_id, l.name, max(s.measured_at) at time zone 'Asia/Seoul' as last_measured_kst
 from parking_lot l join parking_status s using (lot_id)
+where l.source = 'seoul'
 group by l.lot_id, l.name
 having max(s.measured_at) < now() - interval '3 hours'
 order by 3;

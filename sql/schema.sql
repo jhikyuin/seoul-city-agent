@@ -37,12 +37,14 @@ create table if not exists parking_lot (
     lot_id   text primary key,
     name     text not null,
     address  text,
-    capacity integer
+    capacity integer,
+    source   text not null default 'seoul'  -- seoul: 서울시 API(시영), kotsa: 한국교통안전공단 API(구영 등)
 );
+alter table parking_lot add column if not exists source text not null default 'seoul';  -- 이미 만든 DB용
 
 create table if not exists parking_status (
     lot_id      text        not null references parking_lot,
-    measured_at timestamptz not null,  -- API가 알려준 기준 시각
+    measured_at timestamptz not null,  -- API가 알려준 기준 시각. source가 kotsa면 받은 시각을 15분 단위로 내림
     parked      integer     not null,
     primary key (lot_id, measured_at)
 );

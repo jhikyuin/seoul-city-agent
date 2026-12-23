@@ -7,7 +7,7 @@ import psycopg
 from collect import ApiError, env, load_env
 
 WARN_RATIO = 0.7
-MAX_AGE_HOURS = {"bike": 2, "parking": 2, "forecast": 8}
+MAX_AGE_HOURS = {"bike": 2, "parking": 2, "parking_gu": 2, "forecast": 8}
 
 
 def find_problems(conn, limit_mb):
