@@ -1,0 +1,25 @@
+name: health
+on:
+  schedule:
+    - cron: "17 0 * * *" # 매일 09:17 KST
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - run: python collector/health.py
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DB_LIMIT_MB: ${{ vars.DB_LIMIT_MB }}
+      - name: 마지막 커밋이 35일 안인지 확인 (60일이면 예약 실행이 꺼짐)
+        if: always()
+        run: test $(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 )) -lt 35
